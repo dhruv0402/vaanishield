@@ -114,13 +114,8 @@ def explain_prediction(
         if weighted_mat is not None:
             # Pick the dominant acoustic feature at this specific boundary
             pt_scores = weighted_mat[i].copy()
-            # Ensure consecutive boundaries highlight distinct primary cues when close
-            top_feature_idx = int(np.argsort(pt_scores)[-(1 + (i % min(2, n_base_features)))]) if i > 0 and int(np.argmax(pt_scores)) == int(np.argmax(weighted_mat[i - 1])) else int(np.argmax(pt_scores))
-            rel_norm = float(raw_pt_strengths[i] / max_strength)
-            if overall_spoof_prob is not None:
-                pt_anomaly = float(np.clip(overall_spoof_prob * (0.72 + 0.28 * rel_norm), 0.02, 0.985))
-            else:
-                pt_anomaly = float(np.clip(1.0 / (1.0 + np.exp(-float(np.sum(base_contrib)) * (raw_pt_strengths[i] / mean_strength))), 0.05, 0.95))
+            top_feature_idx = int(np.argmax(pt_scores))
+            pt_anomaly = float(np.clip(1.0 / (1.0 + np.exp(-float(np.sum(pt_scores)))), 0.02, 0.985))
             feat_dict = {FEATURE_NAMES[j]: round(float(per_boundary_mats[i][j]), 4) for j in range(n_base_features)}
         else:
             order = np.argsort(np.abs(base_contrib))[::-1]

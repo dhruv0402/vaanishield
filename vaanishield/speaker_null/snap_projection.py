@@ -19,6 +19,7 @@ Mathematical formulation:
 """
 
 from dataclasses import dataclass
+import os
 from typing import Optional, Tuple, List, Any, Union
 import numpy as np
 from sklearn.decomposition import PCA
@@ -30,6 +31,29 @@ from vaanishield.utils.audio_io import load_audio
 from vaanishield.utils.logging_utils import get_logger
 
 logger = get_logger("snap_projection")
+
+_SSL_MODEL_CACHE: dict = {}
+
+
+def _get_ssl_model(backbone: str):
+    """Lazy-load and cache HuggingFace SSL speech encoder (WavLM / wav2vec2)."""
+    if os.environ.get("VAANISHIELD_DISABLE_SSL", "").strip() in ("1", "true", "yes"):
+        return None
+    if backbone in _SSL_MODEL_CACHE:
+        return _SSL_MODEL_CACHE[backbone]
+    try:
+        import torch
+        from transformers import AutoFeatureExtractor, AutoModel
+        extractor = AutoFeatureExtractor.from_pretrained(backbone)
+        model = AutoModel.from_pretrained(backbone)
+        model.eval()
+        _SSL_MODEL_CACHE[backbone] = (extractor, model, torch)
+        logger.info(f"Loaded real SSL backbone: {backbone}")
+        return _SSL_MODEL_CACHE[backbone]
+    except Exception as e:
+        logger.warning(f"SSL backbone '{backbone}' unavailable ({e}); using spectral statistics fallback.")
+        _SSL_MODEL_CACHE[backbone] = None
+        return None
 
 
 @dataclass
@@ -131,7 +155,25 @@ class SpeakerNullingProjector:
             logger.error(f"Failed to load audio for embedding: {audio_input}: {e}")
             return np.zeros(self.embedding_dim, dtype=np.float32)
 
-        # Multi-resolution representation capturing SSL speech pooling properties
+        ssl_bundle = _get_ssl_model(self.ssl_backbone)
+        if ssl_bundle is not None:
+            extractor, model, torch = ssl_bundle
+            try:
+                inputs = extractor(y, sampling_rate=sr, return_tensors="pt", padding=True)
+                with torch.no_grad():
+                    outputs = model(**inputs)
+                hidden = outputs.last_hidden_state.squeeze(0).cpu().numpy()
+                emb = np.mean(hidden, axis=0).astype(np.float32)[:self.embedding_dim]
+                if len(emb) < self.embedding_dim:
+                    emb = np.pad(emb, (0, self.embedding_dim - len(emb)))
+                norm = np.linalg.norm(emb)
+                if norm > 0:
+                    emb = emb / norm
+                return emb.astype(np.float32)
+            except Exception as e:
+                logger.warning(f"SSL forward pass failed ({e}); falling back to spectral statistics.")
+
+        # Fallback representation when transformers/SSL model is unavailable
         n_fft = 512
         hop = 160
         mel = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=n_fft, hop_length=hop, n_mels=128)

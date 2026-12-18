@@ -180,7 +180,23 @@ def align_tokens_to_audio(
     audio, sr = load_audio(audio_path)
     total_duration = len(audio) / sr
 
-    # Acoustic Energy Envelope & VAD Guidance:
+    if backend == "whisper":
+        try:
+            import whisper
+            model = whisper.load_model("tiny")
+            result = model.transcribe(audio_path, word_timestamps=True, verbose=False)
+            whisper_words = []
+            for seg in result.get("segments", []):
+                for w in seg.get("words", []):
+                    word_text = str(w.get("word", "")).strip()
+                    if word_text:
+                        whisper_words.append((word_text, float(w["start"]), float(w["end"])))
+            if whisper_words:
+                return whisper_words
+        except Exception:
+            pass
+
+    # Acoustic Energy Envelope & VAD Guidance fallback:
     # Instead of dividing purely by character count across the file duration,
     # compute short-term acoustic energy to detect leading/trailing pauses,
     # silent pauses between phrases, and allocate duration according to
