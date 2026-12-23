@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
+Disallow: /api/
 
-Sitemap: https://vaanishield.internal/sitemap.xml
+Sitemap: https://vaanishield.ai/sitemap.xml

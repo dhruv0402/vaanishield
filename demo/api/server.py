@@ -8,7 +8,9 @@ from typing import Optional, List
 
 import numpy as np
 import yaml
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException, WebSocket, WebSocketDisconnect
+from collections import defaultdict, deque
+import uuid
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -53,6 +55,68 @@ from vaanishield.fusion.explain import explain_prediction
 from vaanishield.reporting.certificate import generate_forensic_certificate_pdf, compute_sha256
 
 app = FastAPI(title="VaaniShield Research & Detection API", version="2.0.0")
+
+_START_TIME = time.time()
+_RATE_LIMIT_RPM = int(os.environ.get("VAANISHIELD_RATE_LIMIT_RPM", "120"))
+_RATE_BUCKETS: dict = defaultdict(deque)
+_METRICS = {
+    "requests_total": 0,
+    "errors_total": 0,
+    "rate_limited_total": 0,
+    "total_latency_ms": 0.0,
+}
+
+
+@app.middleware("http")
+async def observability_and_rate_limit_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    start = time.perf_counter()
+
+    if request.url.path.startswith("/api/") and request.url.path not in ("/api/health", "/api/metrics"):
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        bucket = _RATE_BUCKETS[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= _RATE_LIMIT_RPM:
+            _METRICS["rate_limited_total"] += 1
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Try again shortly.", "request_id": req_id},
+                headers={"Retry-After": "60", "X-Request-ID": req_id},
+            )
+        bucket.append(now)
+
+    try:
+        response = await call_next(request)
+    except Exception:
+        _METRICS["errors_total"] += 1
+        raise
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    _METRICS["requests_total"] += 1
+    _METRICS["total_latency_ms"] += elapsed_ms
+    if response.status_code >= 500:
+        _METRICS["errors_total"] += 1
+
+    response.headers["X-Request-ID"] = req_id
+    response.headers["X-Response-Time-ms"] = f"{elapsed_ms:.2f}"
+    if request.url.path.startswith("/api/audio/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=3600")
+    return response
+
+
+@app.get("/api/metrics")
+def get_metrics():
+    total = _METRICS["requests_total"]
+    avg_ms = (_METRICS["total_latency_ms"] / total) if total > 0 else 0.0
+    return {
+        "uptime_sec": round(time.time() - _START_TIME, 2),
+        "requests_total": total,
+        "errors_total": _METRICS["errors_total"],
+        "rate_limited_total": _METRICS["rate_limited_total"],
+        "avg_latency_ms": round(avg_ms, 2),
+    }
 
 app.add_middleware(
     CORSMiddleware,
